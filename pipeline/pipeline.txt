@@ -1,0 +1,197 @@
+pipeline {
+
+    agent any
+
+    environment {
+
+        JAVA_HOME = "C:\\Program Files\\Java\\jdk-11.0.15.1"
+
+        MAVEN_HOME = "C:\\ProgramData\\Jenkins\\.jenkins\\tools\\hudson.tasks.Maven_MavenInstallation\\Maven"
+
+        PATH = "${JAVA_HOME}\\bin;${MAVEN_HOME}\\bin;${env.PATH}"
+
+        TOMCAT_HOME = "D:\\DevOps And Tools\\TOMCAT SERVER\\apache-tomcat-9.0.113"
+
+        TOMCAT_WEBAPPS_PATH = "${TOMCAT_HOME}\\webapps"
+
+        TOMCAT_SERVICE_NAME = "Tomcat9"
+
+        DOCKER_PATH = "D:\\docker\\docker-project04"
+
+        MAVEN_OPTS = "-Dhttps.protocols=TLSv1.2"
+
+        APP_NAME = "ORSProject-04"
+    }
+
+    stages {
+
+        stage('Cleanup Workspace') {
+            steps {
+                deleteDir()
+            }
+        }
+
+        stage('Clone Repository') {
+            steps {
+                git branch: 'main',
+                    credentialsId: 'github-credentials',
+                    url: 'https://github.com/harshitpanchal9755/ORSProject-04.git'
+            }
+        }
+
+        // FIX 1: Added -Dmaven.repo.local and corrected -f path to include subfolder
+        stage('Build WAR File') {
+            steps {
+                echo "Building WAR File..."
+                bat """
+                "%MAVEN_HOME%\\bin\\mvn.cmd" clean package ^
+                -DskipTests ^
+                -Dmaven.repo.local=.m2/repository ^
+                -f ${APP_NAME}/pom.xml
+                """
+            }
+        }
+
+        stage('Remove Old Deployment') {
+            steps {
+                echo "Removing old WAR and extracted folder..."
+                bat """
+                if exist "${TOMCAT_WEBAPPS_PATH}\\ORSProject-04" (
+                    rmdir /S /Q "${TOMCAT_WEBAPPS_PATH}\\ORSProject-04"
+                )
+                if exist "${TOMCAT_WEBAPPS_PATH}\\ORSProject-04.war" (
+                    del /Q "${TOMCAT_WEBAPPS_PATH}\\ORSProject-04.war"
+                )
+                """
+            }
+        }
+
+        // FIX 2: Added WAR existence check with error exit to prevent silent failures
+        stage('Copy WAR File') {
+            steps {
+                script {
+                    def warFile = "${APP_NAME}\\target\\${APP_NAME}.war"
+                    def warDest = "${TOMCAT_WEBAPPS_PATH}\\${APP_NAME}.war"
+
+                    echo "Copying WAR to Tomcat..."
+                    bat """
+                    copy /Y "${warFile}" "${warDest}"
+                    if not exist "${warDest}" (
+                        echo ERROR: WAR file not found at destination!
+                        exit /b 1
+                    )
+                    dir "${warDest}"
+                    """
+
+                    echo "Copying WAR to Docker Folder..."
+                    bat """
+                    copy /Y "${warFile}" "${DOCKER_PATH}\\${APP_NAME}.war"
+                    """
+                }
+            }
+        }
+
+        stage('Ensure Tomcat Service Exists') {
+            steps {
+                script {
+                    def serviceExists = bat(
+                        script: "sc query ${TOMCAT_SERVICE_NAME}",
+                        returnStatus: true
+                    ) == 0
+
+                    if (!serviceExists) {
+                        echo "Installing Tomcat Service..."
+                        bat """
+                        cd /d "${TOMCAT_HOME}\\bin"
+                        service.bat install
+                        """
+                        sleep time: 10, unit: 'SECONDS'
+                    } else {
+                        echo "Tomcat Service Already Exists"
+                    }
+                }
+            }
+        }
+
+        // FIX 3: Added wait loop after stop (instead of bare sleep 10) to ensure
+        //         Tomcat is fully stopped before WAR is deployed
+        stage('Restart Tomcat') {
+            steps {
+                script {
+                    def status = bat(
+                        script: "sc query ${TOMCAT_SERVICE_NAME} | findstr /I \"RUNNING\"",
+                        returnStatus: true
+                    ) == 0
+
+                    if (status) {
+                        echo "Stopping Tomcat..."
+                        bat "sc stop ${TOMCAT_SERVICE_NAME}"
+                        bat """
+                        :waitStop
+                        sc query ${TOMCAT_SERVICE_NAME} | findstr /I "STOPPED" >nul
+                        if errorlevel 1 (
+                            timeout /t 3 /nobreak >nul
+                            goto waitStop
+                        )
+                        echo Tomcat stopped successfully.
+                        """
+                    }
+
+                    echo "Starting Tomcat..."
+                    def startResult = bat(
+                        script: "sc start ${TOMCAT_SERVICE_NAME}",
+                        returnStatus: true
+                    )
+                    if (startResult != 0) {
+                        error "Failed to start Tomcat service! Check Windows Event Viewer."
+                    }
+                    sleep time: 40, unit: 'SECONDS'
+                }
+            }
+        }
+
+        // FIX 4: Replaced curl with PowerShell retry loop (6 retries, 5s apart)
+        stage('Verify Deployment') {
+            steps {
+                powershell """
+                    \$url = 'http://localhost:8080/${APP_NAME}/'
+                    \$maxRetries = 6
+                    \$retryCount = 0
+                    \$success = \$false
+
+                    while (\$retryCount -lt \$maxRetries) {
+                        try {
+                            \$response = Invoke-WebRequest -Uri \$url -UseBasicParsing -TimeoutSec 10
+                            Write-Host 'Application is UP! HTTP Status:' \$response.StatusCode
+                            \$success = \$true
+                            break
+                        } catch {
+                            \$retryCount++
+                            Write-Host 'Attempt' \$retryCount 'failed. Waiting 5s...'
+                            Start-Sleep -Seconds 5
+                        }
+                    }
+
+                    if (-not \$success) {
+                        Write-Host 'App not reachable after retries. Check Tomcat logs.'
+                        exit 1
+                    }
+                """
+            }
+        }
+    }
+
+    // FIX 5: Reordered post blocks to success → failure → always (always must be last)
+    post {
+        success {
+            echo "Deployment Successful. App at: http://localhost:8080/${APP_NAME}/"
+        }
+        failure {
+            echo "Deployment Failed. Check Tomcat logs at: ${TOMCAT_HOME}\\logs\\catalina.out"
+        }
+        always {
+            echo 'Cleaning Workspace...'
+            deleteDir()
+        }
+    }
+}
